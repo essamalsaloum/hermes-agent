@@ -26,12 +26,15 @@ Usage::
         print(result["transcript"])
 """
 
+import gc
 import logging
 import os
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Optional, Dict, Any
 from urllib.parse import urljoin
@@ -100,9 +103,15 @@ MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB
 OPENAI_MODELS = {"whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"}
 GROQ_MODELS = {"whisper-large-v3", "whisper-large-v3-turbo", "distil-whisper-large-v3-en"}
 
-# Singleton for the local model — loaded once, reused across calls
+# Singleton for the local model — loaded lazily, reused across calls, then
+# evicted after configurable idle time so large models do not sit in GPU VRAM
+# forever. The timer is process-local and resets after every transcription.
 _local_model: Optional[object] = None
 _local_model_name: Optional[str] = None
+_local_model_last_used_at: Optional[float] = None
+_local_model_unload_timer: Optional[threading.Timer] = None
+_local_model_lock = threading.RLock()
+DEFAULT_LOCAL_MODEL_IDLE_UNLOAD_SECONDS = 3600
 
 # ---------------------------------------------------------------------------
 # Config helpers
@@ -360,6 +369,134 @@ def _looks_like_cuda_lib_error(exc: BaseException) -> bool:
     return any(marker in msg for marker in _CUDA_LIB_ERROR_MARKERS)
 
 
+def _coerce_local_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on", "y"}:
+            return True
+        if text in {"0", "false", "no", "off", "n"}:
+            return False
+    return default
+
+
+def _coerce_positive_int(value: Any, default: int) -> int:
+    try:
+        parsed = int(value)
+        return parsed if parsed > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _coerce_positive_float(value: Any, default: Optional[float] = None) -> Optional[float]:
+    try:
+        parsed = float(value)
+        return parsed if parsed > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _build_local_transcribe_kwargs(local_config: dict, forced_lang: Optional[str]) -> Dict[str, Any]:
+    """Build faster-whisper transcribe kwargs from stt.local config."""
+    kwargs: Dict[str, Any] = {
+        "beam_size": _coerce_positive_int(local_config.get("beam_size"), 5)
+    }
+    if forced_lang:
+        kwargs["language"] = forced_lang
+
+    if _coerce_local_bool(local_config.get("vad_filter"), default=False):
+        kwargs["vad_filter"] = True
+        vad_parameters = local_config.get("vad_parameters")
+        if isinstance(vad_parameters, dict):
+            kwargs["vad_parameters"] = dict(vad_parameters)
+
+    language_detection_threshold = _coerce_positive_float(
+        local_config.get("language_detection_threshold")
+    )
+    if language_detection_threshold is not None:
+        kwargs["language_detection_threshold"] = language_detection_threshold
+
+    language_detection_segments = _coerce_positive_int(
+        local_config.get("language_detection_segments"), 0
+    )
+    if language_detection_segments:
+        kwargs["language_detection_segments"] = language_detection_segments
+
+    return kwargs
+
+
+def _get_local_idle_unload_seconds(local_config: dict) -> int:
+    return _coerce_positive_int(
+        local_config.get("idle_unload_seconds"),
+        DEFAULT_LOCAL_MODEL_IDLE_UNLOAD_SECONDS,
+    )
+
+
+def _release_local_whisper_model(reason: str = "idle timeout") -> None:
+    """Drop the cached local STT model and ask Python/CUDA to release memory."""
+    global _local_model, _local_model_name, _local_model_last_used_at, _local_model_unload_timer
+    with _local_model_lock:
+        had_model = _local_model is not None
+        _local_model = None
+        _local_model_name = None
+        _local_model_last_used_at = None
+        timer = _local_model_unload_timer
+        if timer is not None and timer is not threading.current_thread():
+            timer.cancel()
+        _local_model_unload_timer = None
+
+    gc.collect()
+    try:
+        import torch  # type: ignore
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            try:
+                torch.cuda.ipc_collect()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if had_model:
+        logger.info("Unloaded local faster-whisper STT model after %s", reason)
+
+
+def _unload_local_model_if_idle(idle_seconds: int, expected_last_used_at: float) -> None:
+    with _local_model_lock:
+        if _local_model is None or _local_model_last_used_at is None:
+            return
+        if _local_model_last_used_at != expected_last_used_at:
+            return
+        idle_for = time.monotonic() - _local_model_last_used_at
+        if idle_for < idle_seconds:
+            return
+    _release_local_whisper_model(f"{idle_seconds}s idle")
+
+
+def _schedule_local_model_unload(idle_seconds: int) -> None:
+    """Schedule process-local idle eviction for the cached local STT model."""
+    global _local_model_unload_timer
+    if idle_seconds <= 0:
+        return
+    with _local_model_lock:
+        if _local_model_last_used_at is None:
+            return
+        if _local_model_unload_timer is not None:
+            _local_model_unload_timer.cancel()
+        timer = threading.Timer(
+            idle_seconds,
+            _unload_local_model_if_idle,
+            args=(idle_seconds, _local_model_last_used_at),
+        )
+        timer.daemon = True
+        _local_model_unload_timer = timer
+        timer.start()
+
+
 def _load_local_whisper_model(model_name: str):
     """Load faster-whisper with graceful CUDA → CPU fallback.
 
@@ -389,58 +526,119 @@ def _load_local_whisper_model(model_name: str):
 
 def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
     """Transcribe using faster-whisper (local, free)."""
-    global _local_model, _local_model_name
+    global _local_model, _local_model_name, _local_model_last_used_at
 
     if not _HAS_FASTER_WHISPER:
         return {"success": False, "transcript": "", "error": "faster-whisper not installed"}
 
     try:
-        # Lazy-load the model (downloads on first use, ~150 MB for 'base')
-        if _local_model is None or _local_model_name != model_name:
-            logger.info("Loading faster-whisper model '%s' (first load downloads the model)...", model_name)
-            _local_model = _load_local_whisper_model(model_name)
-            _local_model_name = model_name
+        stt_config = _load_stt_config()
+        local_config = stt_config.get("local", {}) if isinstance(stt_config, dict) else {}
+        if not isinstance(local_config, dict):
+            local_config = {}
 
         # Language: config.yaml (stt.local.language) > env var > auto-detect.
         _forced_lang = (
-            _load_stt_config().get("local", {}).get("language")
+            local_config.get("language")
             or os.getenv(LOCAL_STT_LANGUAGE_ENV)
             or None
         )
-        transcribe_kwargs = {"beam_size": 5}
-        if _forced_lang:
-            transcribe_kwargs["language"] = _forced_lang
+        transcribe_kwargs = _build_local_transcribe_kwargs(local_config, _forced_lang)
+        idle_unload_seconds = _get_local_idle_unload_seconds(local_config)
+        effective_forced_lang = _forced_lang
+        auto_detected_language = None
+        auto_language_probability = None
 
-        try:
-            segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
-            transcript = " ".join(segment.text.strip() for segment in segments)
-        except Exception as exc:
-            # CUDA runtime libs sometimes only fail at dlopen-on-first-use,
-            # AFTER the model loaded successfully.  Evict the broken cached
-            # model, reload on CPU, retry once.  Without this the module-
-            # global `_local_model` is poisoned and every subsequent voice
-            # message on this process fails identically until restart.
-            if not _looks_like_cuda_lib_error(exc):
-                raise
-            logger.warning(
-                "faster-whisper CUDA runtime failed mid-transcribe (%s) — "
-                "evicting cached model and retrying on CPU (int8).",
-                exc,
+        with _local_model_lock:
+            # Lazy-load the model (downloads on first use; large-v3 is several GB).
+            if _local_model is None or _local_model_name != model_name:
+                logger.info(
+                    "Loading faster-whisper model '%s' (first load downloads the model)...",
+                    model_name,
+                )
+                _local_model = _load_local_whisper_model(model_name)
+                _local_model_name = model_name
+
+            try:
+                segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
+                transcript = " ".join(segment.text.strip() for segment in segments)
+            except Exception as exc:
+                # CUDA runtime libs sometimes only fail at dlopen-on-first-use,
+                # AFTER the model loaded successfully.  Evict the broken cached
+                # model, reload on CPU, retry once.  Without this the module-
+                # global `_local_model` is poisoned and every subsequent voice
+                # message on this process fails identically until restart.
+                if not _looks_like_cuda_lib_error(exc):
+                    raise
+                logger.warning(
+                    "faster-whisper CUDA runtime failed mid-transcribe (%s) — "
+                    "evicting cached model and retrying on CPU (int8).",
+                    exc,
+                )
+                _local_model = None
+                _local_model_name = None
+                from faster_whisper import WhisperModel
+                _local_model = WhisperModel(model_name, device="cpu", compute_type="int8")
+                _local_model_name = model_name
+                segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
+                transcript = " ".join(segment.text.strip() for segment in segments)
+
+            initial_language = getattr(info, "language", None)
+            initial_probability = getattr(info, "language_probability", None)
+            fallback_language = str(
+                local_config.get("low_confidence_fallback_language")
+                or local_config.get("fallback_language")
+                or ""
+            ).strip()
+            retry_threshold = _coerce_positive_float(
+                local_config.get("language_detection_threshold")
             )
-            _local_model = None
-            _local_model_name = None
-            from faster_whisper import WhisperModel
-            _local_model = WhisperModel(model_name, device="cpu", compute_type="int8")
-            _local_model_name = model_name
-            segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
-            transcript = " ".join(segment.text.strip() for segment in segments)
+            if (
+                not _forced_lang
+                and fallback_language
+                and retry_threshold is not None
+                and isinstance(initial_probability, (int, float))
+                and float(initial_probability) < retry_threshold
+            ):
+                auto_detected_language = initial_language if isinstance(initial_language, str) else None
+                auto_language_probability = float(initial_probability)
+                logger.info(
+                    "Local STT auto language confidence %.3f below %.3f; retrying with language=%s",
+                    auto_language_probability,
+                    retry_threshold,
+                    fallback_language,
+                )
+                fallback_kwargs = dict(transcribe_kwargs)
+                fallback_kwargs["language"] = fallback_language
+                segments, info = _local_model.transcribe(file_path, **fallback_kwargs)
+                transcript = " ".join(segment.text.strip() for segment in segments)
+                effective_forced_lang = fallback_language
+
+            _local_model_last_used_at = time.monotonic()
+            _schedule_local_model_unload(idle_unload_seconds)
+
+        detected_language = getattr(info, "language", None)
+        language_probability = getattr(info, "language_probability", None)
+        if not isinstance(detected_language, str):
+            detected_language = None
+        if not isinstance(language_probability, (int, float)):
+            language_probability = None
 
         logger.info(
             "Transcribed %s via local whisper (%s, lang=%s, %.1fs audio)",
-            Path(file_path).name, model_name, info.language, info.duration,
+            Path(file_path).name, model_name, detected_language, getattr(info, "duration", 0.0),
         )
 
-        return {"success": True, "transcript": transcript, "provider": "local"}
+        return {
+            "success": True,
+            "transcript": transcript,
+            "provider": "local",
+            "detected_language": detected_language,
+            "language_probability": language_probability,
+            "forced_language": effective_forced_lang,
+            "auto_detected_language": auto_detected_language,
+            "auto_language_probability": auto_language_probability,
+        }
 
     except Exception as e:
         logger.error("Local transcription failed: %s", e, exc_info=True)

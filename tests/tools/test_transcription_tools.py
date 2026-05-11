@@ -509,6 +509,148 @@ class TestTranscribeLocalExtended:
         assert result["success"] is True
         assert result["transcript"] == "Hello world"
 
+    def test_returns_language_metadata(self, tmp_path):
+        audio = tmp_path / "test.ogg"
+        audio.write_bytes(b"fake")
+
+        segment = MagicMock()
+        segment.text = "Hello"
+        info = MagicMock()
+        info.language = "en"
+        info.language_probability = 0.987
+        info.duration = 1.5
+
+        mock_model = MagicMock()
+        mock_model.transcribe.return_value = ([segment], info)
+
+        with patch("tools.transcription_tools._HAS_FASTER_WHISPER", True), \
+             patch("faster_whisper.WhisperModel", return_value=mock_model), \
+             patch("tools.transcription_tools._load_stt_config", return_value={"local": {"language": ""}}), \
+             patch("tools.transcription_tools._local_model", None), \
+             patch("tools.transcription_tools._local_model_name", None):
+            from tools.transcription_tools import _transcribe_local
+            result = _transcribe_local(str(audio), "base")
+
+        assert result["success"] is True
+        assert result["provider"] == "local"
+        assert result["detected_language"] == "en"
+        assert result["language_probability"] == 0.987
+        assert result["forced_language"] is None
+
+    def test_local_transcribe_uses_configured_quality_options(self, tmp_path):
+        """Local faster-whisper should honor quality/language-detection config."""
+        audio = tmp_path / "test.ogg"
+        audio.write_bytes(b"fake")
+
+        segment = MagicMock()
+        segment.text = "Hello"
+        info = MagicMock()
+        info.language = "en"
+        info.language_probability = 0.91
+        info.duration = 2.0
+
+        mock_model = MagicMock()
+        mock_model.transcribe.return_value = ([segment], info)
+
+        stt_config = {
+            "local": {
+                "language": "",
+                "beam_size": 7,
+                "vad_filter": True,
+                "vad_parameters": {"min_silence_duration_ms": 500},
+                "language_detection_threshold": 0.85,
+                "language_detection_segments": 3,
+                "idle_unload_seconds": 3600,
+            }
+        }
+
+        with patch("tools.transcription_tools._HAS_FASTER_WHISPER", True), \
+             patch("faster_whisper.WhisperModel", return_value=mock_model), \
+             patch("tools.transcription_tools._load_stt_config", return_value=stt_config), \
+             patch("tools.transcription_tools._schedule_local_model_unload") as schedule_unload, \
+             patch("tools.transcription_tools._local_model", None), \
+             patch("tools.transcription_tools._local_model_name", None):
+            from tools.transcription_tools import _transcribe_local
+            result = _transcribe_local(str(audio), "large-v3")
+
+        assert result["success"] is True
+        kwargs = mock_model.transcribe.call_args.kwargs
+        assert kwargs["beam_size"] == 7
+        assert kwargs["vad_filter"] is True
+        assert kwargs["vad_parameters"] == {"min_silence_duration_ms": 500}
+        assert kwargs["language_detection_threshold"] == 0.85
+        assert kwargs["language_detection_segments"] == 3
+        assert "language" not in kwargs
+        schedule_unload.assert_called_once_with(3600)
+
+    def test_release_local_whisper_model_clears_cached_model(self):
+        """Idle unload should drop the cached model/name so VRAM can be released."""
+        import tools.transcription_tools as tt
+
+        tt._local_model = object()
+        tt._local_model_name = "large-v3"
+        tt._local_model_last_used_at = 123.0
+
+        with patch("tools.transcription_tools.gc.collect") as collect:
+            tt._release_local_whisper_model("unit test")
+
+        assert tt._local_model is None
+        assert tt._local_model_name is None
+        assert tt._local_model_last_used_at is None
+        collect.assert_called_once()
+
+    def test_low_confidence_auto_detection_retries_with_configured_fallback_language(self, tmp_path):
+        """Low-confidence auto language detection should retry with fallback language."""
+        audio = tmp_path / "test.ogg"
+        audio.write_bytes(b"fake")
+
+        bad_segment = MagicMock()
+        bad_segment.text = "إنه ليس في وسل"
+        bad_info = MagicMock()
+        bad_info.language = "ar"
+        bad_info.language_probability = 0.46
+        bad_info.duration = 3.0
+
+        good_segment = MagicMock()
+        good_segment.text = "It is inside my home folder"
+        good_info = MagicMock()
+        good_info.language = "en"
+        good_info.language_probability = 1.0
+        good_info.duration = 3.0
+
+        mock_model = MagicMock()
+        mock_model.transcribe.side_effect = [([bad_segment], bad_info), ([good_segment], good_info)]
+
+        stt_config = {
+            "local": {
+                "language": "",
+                "language_detection_threshold": 0.85,
+                "low_confidence_fallback_language": "en",
+                "idle_unload_seconds": 3600,
+            }
+        }
+
+        with patch("tools.transcription_tools._HAS_FASTER_WHISPER", True), \
+             patch("faster_whisper.WhisperModel", return_value=mock_model), \
+             patch("tools.transcription_tools._load_stt_config", return_value=stt_config), \
+             patch("tools.transcription_tools._schedule_local_model_unload"), \
+             patch("tools.transcription_tools._local_model", None), \
+             patch("tools.transcription_tools._local_model_name", None):
+            from tools.transcription_tools import _transcribe_local
+            result = _transcribe_local(str(audio), "large-v3")
+
+        assert result["success"] is True
+        assert result["transcript"] == "It is inside my home folder"
+        assert result["detected_language"] == "en"
+        assert result["language_probability"] == 1.0
+        assert result["forced_language"] == "en"
+        assert result["auto_detected_language"] == "ar"
+        assert result["auto_language_probability"] == 0.46
+        first_kwargs = mock_model.transcribe.call_args_list[0].kwargs
+        second_kwargs = mock_model.transcribe.call_args_list[1].kwargs
+        assert "language" not in first_kwargs
+        assert second_kwargs["language"] == "en"
+
     def test_load_time_cuda_lib_failure_falls_back_to_cpu(self, tmp_path):
         """Missing libcublas at load time → reload on CPU, succeed."""
         audio = tmp_path / "test.ogg"

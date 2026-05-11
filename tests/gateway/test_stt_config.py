@@ -74,6 +74,65 @@ async def test_enrich_message_with_transcription_avoids_bogus_no_provider_messag
 
 
 @pytest.mark.asyncio
+async def test_enrich_message_with_transcription_includes_language_metadata():
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = GatewayConfig(stt_enabled=True)
+
+    with patch(
+        "tools.transcription_tools.transcribe_audio",
+        return_value={
+            "success": True,
+            "transcript": "Have you finished or not?",
+            "provider": "local",
+            "detected_language": "en",
+            "language_probability": 0.9812,
+        },
+    ):
+        result = await runner._enrich_message_with_transcription(
+            "",
+            ["/tmp/voice.ogg"],
+        )
+
+    assert "STT provider: local" in result
+    assert "detected language: en" in result
+    assert "language confidence: 0.981" in result
+    assert "Use the detected language metadata" in result
+    assert "Have you finished or not?" in result
+
+
+@pytest.mark.asyncio
+async def test_enrich_message_with_transcription_marks_low_confidence_language_advisory():
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner.config = GatewayConfig(stt_enabled=True)
+
+    with patch(
+        "tools.transcription_tools.transcribe_audio",
+        return_value={
+            "success": True,
+            "transcript": "I am talking about speech to text",
+            "provider": "local",
+            "detected_language": "ar",
+            "language_probability": 0.562,
+        },
+    ):
+        result = await runner._enrich_message_with_transcription(
+            "",
+            ["/tmp/voice.ogg"],
+        )
+
+    assert "detected language: ar" in result
+    assert "language confidence: 0.562" in result
+    assert "below reliable threshold" in result
+    assert "advisory only" in result
+    assert "must not override explicit user language preference" in result
+    assert "I am talking about speech to text" in result
+
+
+@pytest.mark.asyncio
 async def test_prepare_inbound_message_text_transcribes_queued_voice_event():
     from gateway.run import GatewayRunner
 

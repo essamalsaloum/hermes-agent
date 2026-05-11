@@ -12540,9 +12540,56 @@ class GatewayRunner:
                 result = await asyncio.to_thread(transcribe_audio, path)
                 if result["success"]:
                     transcript = result["transcript"]
+                    provider = result.get("provider")
+                    detected_language = result.get("detected_language")
+                    language_probability = result.get("language_probability")
+                    forced_language = result.get("forced_language")
+                    metadata = []
+                    if provider:
+                        metadata.append(f"STT provider: {provider}")
+                    if detected_language:
+                        metadata.append(f"detected language: {detected_language}")
+                    if language_probability is not None:
+                        try:
+                            metadata.append(
+                                f"language confidence: {float(language_probability):.3f}"
+                            )
+                        except (TypeError, ValueError):
+                            metadata.append(f"language confidence: {language_probability}")
+                    if forced_language:
+                        metadata.append(f"forced language: {forced_language}")
+                    metadata_text = ""
+                    if metadata:
+                        metadata_text = " " + "; ".join(metadata) + "."
+
+                    reliable_language_threshold = 0.85
+                    low_confidence_language = False
+                    try:
+                        low_confidence_language = (
+                            language_probability is not None
+                            and float(language_probability) < reliable_language_threshold
+                            and not forced_language
+                        )
+                    except (TypeError, ValueError):
+                        low_confidence_language = False
+
+                    if low_confidence_language:
+                        language_instruction = (
+                            "Detected language confidence is below reliable threshold "
+                            f"({reliable_language_threshold:.3f}); treat language metadata "
+                            "as advisory only. Do not use it by itself to choose reply "
+                            "language, and it must not override explicit user language "
+                            "preference or the transcript content."
+                        )
+                    else:
+                        language_instruction = (
+                            "Use the detected language metadata to choose the reply "
+                            "language when confidence is reliable."
+                        )
+
                     enriched_parts.append(
-                        f'[The user sent a voice message~ '
-                        f'Here\'s what they said: "{transcript}"]'
+                        f'[The user sent a voice message.{metadata_text} '
+                        f'{language_instruction} Transcript: "{transcript}"]'
                     )
                 else:
                     error = result.get("error", "unknown error")
