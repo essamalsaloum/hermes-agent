@@ -28,6 +28,7 @@ Usage::
 
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -391,6 +392,101 @@ def _load_local_whisper_model(model_name: str):
         return WhisperModel(model_name, device="cpu", compute_type="int8")
 
 
+def _local_transcribe_kwargs(local_config: dict, forced_language: Optional[str]) -> dict:
+    """Build faster-whisper kwargs from config."""
+    kwargs = {"beam_size": int(local_config.get("beam_size", 5) or 5)}
+    if local_config.get("vad_filter") is not None:
+        kwargs["vad_filter"] = bool(local_config.get("vad_filter"))
+    if local_config.get("vad_parameters"):
+        kwargs["vad_parameters"] = local_config.get("vad_parameters")
+    if forced_language:
+        kwargs["language"] = forced_language
+    return kwargs
+
+
+def _join_segments(segments) -> str:
+    return " ".join(segment.text.strip() for segment in segments).strip()
+
+
+def _extract_whisper_metadata(info) -> tuple[Optional[str], Optional[float], Optional[float]]:
+    detected_language = getattr(info, "language", None)
+    language_probability = getattr(info, "language_probability", None)
+    duration = getattr(info, "duration", None)
+    if not isinstance(detected_language, str):
+        detected_language = None
+    if not isinstance(language_probability, (int, float)):
+        language_probability = None
+    if not isinstance(duration, (int, float)):
+        duration = None
+    return detected_language, language_probability, duration
+
+
+def _get_float_config(config: dict, key: str, default: float) -> float:
+    try:
+        return float(config.get(key, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _transcript_repetition_ratio(text: str) -> float:
+    tokens = re.findall(r"\w+", text.lower(), flags=re.UNICODE)
+    if len(tokens) < 4:
+        return 0.0
+    repeated_adjacent = sum(1 for prev, cur in zip(tokens, tokens[1:]) if prev == cur)
+    counts = {token: tokens.count(token) for token in set(tokens)}
+    dominant = max(counts.values(), default=1)
+    return max(repeated_adjacent / (len(tokens) - 1), dominant / len(tokens))
+
+
+def _transcript_quality_score(text: str) -> float:
+    tokens = re.findall(r"\w+", text.lower(), flags=re.UNICODE)
+    if not tokens:
+        return -10.0
+    unique_ratio = len(set(tokens)) / len(tokens)
+    repetition_penalty = _transcript_repetition_ratio(text) * 3.0
+    length_bonus = min(len(tokens), 20) / 20
+    return unique_ratio + length_bonus - repetition_penalty
+
+
+def _should_probe_fallback_language(
+    *,
+    local_config: dict,
+    forced_language: Optional[str],
+    detected_language: Optional[str],
+    language_probability: Optional[float],
+) -> tuple[bool, Optional[str], bool]:
+    """Return (should_probe, fallback_language, force_take_fallback).
+
+    ``low_confidence_fallback_language`` used to be only metadata/config.  Make
+    it operational for auto-detect failures: retry with the fallback language
+    when confidence is below threshold, and also probe just above the threshold
+    so obvious repeated-garbage transcripts can be replaced safely.
+    """
+    if forced_language:
+        return False, None, False
+    fallback_language = (local_config.get("low_confidence_fallback_language") or "").strip()
+    if not fallback_language or detected_language == fallback_language:
+        return False, None, False
+
+    threshold = _get_float_config(local_config, "language_detection_threshold", 0.85)
+    margin = _get_float_config(local_config, "language_detection_probe_margin", 0.05)
+    if language_probability is None or language_probability < threshold:
+        return True, fallback_language, True
+    if language_probability <= threshold + margin:
+        return True, fallback_language, False
+    return False, None, False
+
+
+def _transcribe_with_local_model(model, file_path: str, local_config: dict, forced_language: Optional[str]):
+    segments, info = model.transcribe(
+        file_path,
+        **_local_transcribe_kwargs(local_config, forced_language),
+    )
+    transcript = _join_segments(segments)
+    detected_language, language_probability, duration = _extract_whisper_metadata(info)
+    return transcript, detected_language, language_probability, duration
+
+
 def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
     """Transcribe using faster-whisper (local, free)."""
     global _local_model, _local_model_name
@@ -405,19 +501,22 @@ def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
             _local_model = _load_local_whisper_model(model_name)
             _local_model_name = model_name
 
+        local_config = _load_stt_config().get("local", {})
         # Language: config.yaml (stt.local.language) > env var > auto-detect.
         _forced_lang = (
-            _load_stt_config().get("local", {}).get("language")
+            local_config.get("language")
             or os.getenv(LOCAL_STT_LANGUAGE_ENV)
             or None
         )
-        transcribe_kwargs = {"beam_size": 5}
-        if _forced_lang:
-            transcribe_kwargs["language"] = _forced_lang
+        effective_forced_lang = _forced_lang
 
         try:
-            segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
-            transcript = " ".join(segment.text.strip() for segment in segments)
+            transcript, detected_language, language_probability, duration = _transcribe_with_local_model(
+                _local_model,
+                file_path,
+                local_config,
+                _forced_lang,
+            )
         except Exception as exc:
             # CUDA runtime libs sometimes only fail at dlopen-on-first-use,
             # AFTER the model loaded successfully.  Evict the broken cached
@@ -436,19 +535,49 @@ def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
             from faster_whisper import WhisperModel
             _local_model = WhisperModel(model_name, device="cpu", compute_type="int8")
             _local_model_name = model_name
-            segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
-            transcript = " ".join(segment.text.strip() for segment in segments)
+            transcript, detected_language, language_probability, duration = _transcribe_with_local_model(
+                _local_model,
+                file_path,
+                local_config,
+                _forced_lang,
+            )
 
-        detected_language = getattr(info, "language", None)
-        language_probability = getattr(info, "language_probability", None)
-        if not isinstance(detected_language, str):
-            detected_language = None
-        if not isinstance(language_probability, (int, float)):
-            language_probability = None
+        should_probe, fallback_language, force_take_fallback = _should_probe_fallback_language(
+            local_config=local_config,
+            forced_language=_forced_lang,
+            detected_language=detected_language,
+            language_probability=language_probability,
+        )
+        if should_probe and fallback_language:
+            fallback_transcript, fallback_detected, fallback_probability, fallback_duration = _transcribe_with_local_model(
+                _local_model,
+                file_path,
+                local_config,
+                fallback_language,
+            )
+            fallback_is_better = (
+                _transcript_quality_score(fallback_transcript)
+                > _transcript_quality_score(transcript) + 0.10
+            )
+            if force_take_fallback or fallback_is_better:
+                logger.info(
+                    "Local STT switched from auto lang=%s prob=%s to forced lang=%s",
+                    detected_language,
+                    language_probability,
+                    fallback_language,
+                )
+                transcript = fallback_transcript
+                detected_language = fallback_detected
+                language_probability = fallback_probability
+                duration = fallback_duration
+                effective_forced_lang = fallback_language
 
         logger.info(
             "Transcribed %s via local whisper (%s, lang=%s, %.1fs audio)",
-            Path(file_path).name, model_name, info.language, info.duration,
+            Path(file_path).name,
+            model_name,
+            detected_language,
+            duration or 0.0,
         )
 
         return {
@@ -457,7 +586,7 @@ def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
             "provider": "local",
             "detected_language": detected_language,
             "language_probability": language_probability,
-            "forced_language": _forced_lang,
+            "forced_language": effective_forced_lang,
         }
 
     except Exception as e:
