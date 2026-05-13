@@ -265,6 +265,76 @@ class TestSummaryFailureCooldown:
         assert second is None
         assert mock_call.call_count == 1
 
+    def test_summary_generation_retries_incomplete_chunked_read_once(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "summary after retry"
+
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+
+        messages = [
+            {"role": "user", "content": "do something"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        transient = Exception(
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)"
+        )
+
+        with patch(
+            "agent.context_compressor.call_llm",
+            side_effect=[transient, mock_response],
+        ) as mock_call:
+            summary = c._generate_summary(messages)
+
+        assert summary == f"{SUMMARY_PREFIX}\nsummary after retry"
+        assert mock_call.call_count == 2
+        assert c._last_summary_error is None
+
+    def test_summary_generation_falls_back_after_second_transient_failure(self):
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+
+        messages = [
+            {"role": "user", "content": "do something"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        transient = Exception(
+            "peer closed connection without sending complete message body "
+            "(incomplete chunked read)"
+        )
+
+        with patch(
+            "agent.context_compressor.call_llm",
+            side_effect=[transient, transient],
+        ) as mock_call:
+            summary = c._generate_summary(messages)
+
+        assert summary is None
+        assert mock_call.call_count == 2
+        assert "incomplete chunked read" in (c._last_summary_error or "")
+
+    def test_summary_generation_does_not_retry_auth_errors(self):
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True)
+
+        messages = [
+            {"role": "user", "content": "do something"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        auth_error = Exception("unauthorized")
+        auth_error.status_code = 401
+
+        with patch("agent.context_compressor.call_llm", side_effect=auth_error) as mock_call:
+            summary = c._generate_summary(messages)
+            second = c._generate_summary(messages)
+
+        assert summary is None
+        assert second is None
+        assert mock_call.call_count == 1
+        assert c._last_summary_error == "unauthorized"
+
 
 class TestSummaryFallbackToMainModel:
     """When ``summary_model`` differs from the main model and the summary LLM
@@ -779,6 +849,35 @@ class TestSummaryFailureTrackingForGatewayWarning:
             c.compress(msgs)
         assert c._last_summary_fallback_used is False
         assert c._last_summary_dropped_count == 0
+    def test_transient_stream_interruption_keeps_original_turns_without_fallback_marker(self):
+        with patch("agent.context_compressor.get_model_context_length", return_value=100000):
+            c = ContextCompressor(model="test", quiet_mode=True, protect_first_n=2, protect_last_n=2)
+
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "msg 1"},
+            {"role": "assistant", "content": "msg 2"},
+            {"role": "user", "content": "msg 3"},
+            {"role": "assistant", "content": "msg 4"},
+            {"role": "user", "content": "msg 5"},
+            {"role": "assistant", "content": "msg 6"},
+            {"role": "user", "content": "msg 7"},
+        ]
+
+        with patch(
+            "agent.context_compressor.call_llm",
+            side_effect=InterruptedError("Codex auxiliary Responses stream interrupted"),
+        ):
+            result = c.compress(msgs)
+
+        assert c._last_summary_fallback_used is False
+        assert c._last_summary_dropped_count == 0
+        assert c._last_summary_transient_failure is True
+        assert len(result) == len(msgs)
+        assert not any(
+            isinstance(m.get("content"), str) and "Summary generation was unavailable" in m["content"]
+            for m in result
+        )
 
 
 class TestSummaryPrefixNormalization:

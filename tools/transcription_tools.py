@@ -439,12 +439,26 @@ def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
             segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
             transcript = " ".join(segment.text.strip() for segment in segments)
 
+        detected_language = getattr(info, "language", None)
+        language_probability = getattr(info, "language_probability", None)
+        if not isinstance(detected_language, str):
+            detected_language = None
+        if not isinstance(language_probability, (int, float)):
+            language_probability = None
+
         logger.info(
             "Transcribed %s via local whisper (%s, lang=%s, %.1fs audio)",
             Path(file_path).name, model_name, info.language, info.duration,
         )
 
-        return {"success": True, "transcript": transcript, "provider": "local"}
+        return {
+            "success": True,
+            "transcript": transcript,
+            "provider": "local",
+            "detected_language": detected_language,
+            "language_probability": language_probability,
+            "forced_language": _forced_lang,
+        }
 
     except Exception as e:
         logger.error("Local transcription failed: %s", e, exc_info=True)

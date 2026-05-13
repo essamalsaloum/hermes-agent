@@ -109,6 +109,53 @@ def _content_length_for_budget(raw_content: Any) -> int:
     return total
 
 
+def _is_transient_summary_transport_error(exc: Exception) -> bool:
+    """Return True for one-off summary transport failures worth retrying once.
+
+    Context compression is a continuity-preserving background call. A dropped
+    chunk, timeout, or transient 5xx should not immediately compact prior turns
+    into a fallback marker, especially when the configured compression provider
+    is the same as the main provider and there is no alternate provider to try.
+    """
+    status = getattr(exc, "status_code", None) or getattr(
+        getattr(exc, "response", None), "status_code", None
+    )
+    if isinstance(status, int):
+        if status == 408 or 500 <= status < 600:
+            return True
+        if 400 <= status < 500:
+            return False
+
+    err_text = f"{type(exc).__name__} {exc}".lower()
+    return any(
+        marker in err_text
+        for marker in (
+            "api connection error",
+            "api timeout error",
+            "apiconnectionerror",
+            "connection aborted",
+            "connection error",
+            "connection reset",
+            "connection refused",
+            "connecterror",
+            "incomplete chunked read",
+            "network is unreachable",
+            "no route to host",
+            "peer closed connection",
+            "protocol error",
+            "read error",
+            "readerror",
+            "remote protocol error",
+            "remoteprotocolerror",
+            "server disconnected",
+            "stream interrupted",
+            "interruptederror",
+            "timed out",
+            "timeout",
+        )
+    )
+
+
 def _content_text_for_contains(content: Any) -> str:
     """Return a best-effort text view of message content.
 
@@ -365,6 +412,7 @@ class ContextCompressor(ContextEngine):
         self._context_probe_persistable = False
         self._previous_summary = None
         self._last_summary_error = None
+        self._last_summary_transient_failure = False
         self._last_summary_dropped_count = 0
         self._last_summary_fallback_used = False
         self._last_aux_model_failure_error = None
@@ -473,6 +521,7 @@ class ContextCompressor(ContextEngine):
         self._ineffective_compression_count: int = 0
         self._summary_failure_cooldown_until: float = 0.0
         self._last_summary_error: Optional[str] = None
+        self._last_summary_transient_failure: bool = False
         # When summary generation fails and a static fallback is inserted,
         # record how many turns were unrecoverably dropped so callers
         # (gateway hygiene, /compress) can surface a visible warning.
@@ -944,11 +993,29 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                 },
                 "messages": [{"role": "user", "content": prompt}],
                 "max_tokens": int(summary_budget * 1.3),
+                "extra_body": {"_hermes_ignore_interrupts": True},
                 # timeout resolved from auxiliary.compression.timeout config by call_llm
             }
             if self.summary_model:
                 call_kwargs["model"] = self.summary_model
-            response = call_llm(**call_kwargs)
+            can_retry_same_summary_model = not (
+                self.summary_model and self.summary_model != self.model
+            )
+            for attempt in range(2 if can_retry_same_summary_model else 1):
+                try:
+                    response = call_llm(**call_kwargs)
+                    break
+                except Exception as e:
+                    if attempt == 0 and _is_transient_summary_transport_error(e):
+                        logging.info(
+                            "Context compression summary transport error; "
+                            "%s before fallback: %s",
+                            "retrying once" if can_retry_same_summary_model else "using main model",
+                            e,
+                        )
+                        if can_retry_same_summary_model:
+                            continue
+                    raise
             content = response.choices[0].message.content
             # Handle cases where content is not a string (e.g., dict from llama.cpp)
             if not isinstance(content, str):
@@ -966,6 +1033,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             # No provider configured — long cooldown, unlikely to self-resolve
             self._summary_failure_cooldown_until = time.monotonic() + _SUMMARY_FAILURE_COOLDOWN_SECONDS
             self._last_summary_error = "no auxiliary LLM provider configured"
+            self._last_summary_transient_failure = False
             logging.warning("Context compression: no provider available for "
                             "summary. Middle turns will be dropped without summary "
                             "for %d seconds.",
@@ -1062,6 +1130,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             if len(err_text) > 220:
                 err_text = err_text[:217].rstrip() + "..."
             self._last_summary_error = err_text
+            self._last_summary_transient_failure = _is_transient_summary_transport_error(e)
             logging.warning(
                 "Failed to generate context summary: %s. "
                 "Further summary attempts paused for %d seconds.",
@@ -1375,6 +1444,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
         self._last_summary_dropped_count = 0
         self._last_summary_fallback_used = False
         self._last_summary_error = None
+        self._last_summary_transient_failure = False
         self._last_aux_model_failure_error = None
         self._last_aux_model_failure_model = None
         n_messages = len(messages)
@@ -1458,8 +1528,28 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                     )
             compressed.append(msg)
 
-        # If LLM summary failed, insert a static fallback so the model
-        # knows context was lost rather than silently dropping everything.
+        # If LLM summary failed because of a transient transport/user-interrupt
+        # condition, do NOT replace middle turns with an unsummarized fallback
+        # marker. That marker is visible to the user and, more importantly, it
+        # discards exactly the context compression was supposed to preserve.
+        # Threshold-triggered compression usually happens well before the hard
+        # context limit, so keep the original conversation (with cheap
+        # tool-result pruning already applied), set a cooldown, and try again
+        # later. Non-transient failures keep the legacy explicit fallback so
+        # tests/manual /compress still surface permanent misconfiguration.
+        if not summary and self._last_summary_transient_failure:
+            if not self.quiet_mode:
+                logger.warning(
+                    "Summary generation failed transiently — keeping original "
+                    "turns instead of inserting static fallback context marker"
+                )
+            self._last_summary_dropped_count = 0
+            self._last_summary_fallback_used = False
+            return self._sanitize_tool_pairs(messages)
+
+        # If LLM summary failed for a non-transient reason, insert a static
+        # fallback so the model knows context was lost rather than silently
+        # dropping everything.
         if not summary:
             if not self.quiet_mode:
                 logger.warning("Summary generation failed — inserting static fallback context marker")

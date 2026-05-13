@@ -509,6 +509,34 @@ class TestTranscribeLocalExtended:
         assert result["success"] is True
         assert result["transcript"] == "Hello world"
 
+    def test_returns_language_metadata(self, tmp_path):
+        audio = tmp_path / "test.ogg"
+        audio.write_bytes(b"fake")
+
+        segment = MagicMock()
+        segment.text = "Hello"
+        info = MagicMock()
+        info.language = "en"
+        info.language_probability = 0.987
+        info.duration = 1.5
+
+        mock_model = MagicMock()
+        mock_model.transcribe.return_value = ([segment], info)
+
+        with patch("tools.transcription_tools._HAS_FASTER_WHISPER", True), \
+             patch("faster_whisper.WhisperModel", return_value=mock_model), \
+             patch("tools.transcription_tools._load_stt_config", return_value={"local": {"language": ""}}), \
+             patch("tools.transcription_tools._local_model", None), \
+             patch("tools.transcription_tools._local_model_name", None):
+            from tools.transcription_tools import _transcribe_local
+            result = _transcribe_local(str(audio), "base")
+
+        assert result["success"] is True
+        assert result["provider"] == "local"
+        assert result["detected_language"] == "en"
+        assert result["language_probability"] == 0.987
+        assert result["forced_language"] is None
+
     def test_load_time_cuda_lib_failure_falls_back_to_cpu(self, tmp_path):
         """Missing libcublas at load time → reload on CPU, succeed."""
         audio = tmp_path / "test.ogg"
