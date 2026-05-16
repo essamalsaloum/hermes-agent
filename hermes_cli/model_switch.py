@@ -155,6 +155,79 @@ MODEL_ALIASES: dict[str, ModelIdentity] = {
 
 
 # ---------------------------------------------------------------------------
+# Provider visibility helpers
+# ---------------------------------------------------------------------------
+
+_DEFAULT_HIDDEN_PROVIDER_ALIASES = {
+    "github": "copilot",
+    "github-copilot": "copilot",
+    "github-model": "copilot",
+    "github-models": "copilot",
+    "github-copilot-acp": "copilot-acp",
+    "copilot-acp-agent": "copilot-acp",
+}
+
+
+def _hidden_model_provider_slugs() -> set[str]:
+    """Return provider slugs hidden from /model provider lists.
+
+    This only affects discovery/listing surfaces such as the Telegram/Discord
+    model picker and text fallback. Explicit model switches still work if the
+    user types a provider slug manually.
+
+    Config accepts either location::
+
+        model_picker:
+          hidden_providers: [copilot]
+
+        model:
+          hidden_providers: [copilot]
+    """
+    hidden: set[str] = set()
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config() or {}
+        def _coerce_hidden_values(raw):
+            if raw is None:
+                return []
+            if isinstance(raw, str):
+                stripped = raw.strip()
+                if not stripped:
+                    return []
+                try:
+                    import json
+
+                    parsed = json.loads(stripped)
+                    if isinstance(parsed, list):
+                        return parsed
+                    if isinstance(parsed, str):
+                        return [parsed]
+                except Exception:
+                    pass
+                return [part.strip() for part in stripped.split(",") if part.strip()]
+            if isinstance(raw, (list, tuple, set)):
+                return list(raw)
+            return [raw]
+
+        values = []
+        picker_cfg = cfg.get("model_picker")
+        if isinstance(picker_cfg, dict):
+            values.extend(_coerce_hidden_values(picker_cfg.get("hidden_providers")))
+        model_cfg = cfg.get("model")
+        if isinstance(model_cfg, dict):
+            values.extend(_coerce_hidden_values(model_cfg.get("hidden_providers")))
+        for value in values:
+            slug = str(value or "").strip().strip("'\"").lower()
+            if not slug:
+                continue
+            hidden.add(_DEFAULT_HIDDEN_PROVIDER_ALIASES.get(slug, slug))
+    except Exception:
+        pass
+    return hidden
+
+
+# ---------------------------------------------------------------------------
 # Direct aliases — exact model+provider+base_url for endpoints that aren't
 # in the models.dev catalog (e.g. Ollama Cloud, local servers).
 # Checked BEFORE catalog resolution.  Format:
@@ -1712,6 +1785,12 @@ def list_authenticated_providers(
             _section4_emitted_slugs.add(slug.lower())
 
     # Sort: current provider first, then by model count descending
+    hidden_slugs = _hidden_model_provider_slugs()
+    if hidden_slugs:
+        results = [
+            r for r in results
+            if str(r.get("slug", "")).strip().lower() not in hidden_slugs
+        ]
     results.sort(key=lambda r: (not r["is_current"], -r["total_models"]))
 
     return results

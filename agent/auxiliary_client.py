@@ -678,7 +678,13 @@ class _CodexCompletionsAdapter:
         # that configure reasoning via auxiliary.<task>.extra_body get the
         # same behavior as the main agent's Codex transport.
         extra_body = kwargs.get("extra_body") or {}
+        ignore_interrupts = False
         if isinstance(extra_body, dict):
+            # Internal control used by context compression: a user interrupt/new
+            # gateway message should not turn a best-effort compaction request
+            # into "Codex auxiliary Responses stream interrupted" and then
+            # cause older turns to be replaced by an unsummarized fallback.
+            ignore_interrupts = bool(extra_body.pop("_hermes_ignore_interrupts", False))
             reasoning_cfg = extra_body.get("reasoning")
             if isinstance(reasoning_cfg, dict):
                 if reasoning_cfg.get("enabled") is False:
@@ -758,9 +764,10 @@ class _CodexCompletionsAdapter:
                 timed_out.set()
                 raise TimeoutError(_timeout_message())
             try:
-                from tools.interrupt import is_interrupted
-                if is_interrupted():
-                    raise InterruptedError("Codex auxiliary Responses stream interrupted")
+                if not ignore_interrupts:
+                    from tools.interrupt import is_interrupted
+                    if is_interrupted():
+                        raise InterruptedError("Codex auxiliary Responses stream interrupted")
             except InterruptedError:
                 raise
             except Exception:
